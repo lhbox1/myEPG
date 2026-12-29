@@ -6,10 +6,10 @@ from tqdm.asyncio import tqdm_asyncio
 from datetime import datetime, timezone, timedelta
 import gzip
 import shutil
-from xml.dom import minidom
 import re
 from opencc import OpenCC
 import os
+from functools import lru_cache
 from tqdm import tqdm
 
 TZ_UTC_PLUS_8 = timezone(timedelta(hours=8))
@@ -17,10 +17,14 @@ TZ_UTC_PLUS_8 = timezone(timedelta(hours=8))
 # 【优化 3】将 OpenCC 提为全局变量，避免几十万次重复初始化导致的性能崩溃
 CC_T2S = OpenCC("t2s")
 
+@lru_cache(maxsize=200000)
+def _convert_cached(string):
+    return CC_T2S.convert(string)
+
 def transform2_zh_hans(string):
     if not string:
         return ""
-    return CC_T2S.convert(string)
+    return _convert_cached(string)
 
 # ============ EPG 源预处理规则 ============
 def _adjust_timezone(programme, from_offset, to_offset):
@@ -65,21 +69,21 @@ def preprocess_epg(url, epg_content):
     return ET.tostring(root, encoding='unicode')
 # ============ 预处理规则结束 ============
 
-async def fetch_epg(url):
-    connector = aiohttp.TCPConnector(limit=16, ssl=False)
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/113.0.0.0 Safari/537.36"
-    }
-    try:
-        async with aiohttp.ClientSession(connector=connector, trust_env=True, headers=headers) as session:
+async def fetch_epg(session, url):
+    for attempt in range(2):
+        try:
             async with session.get(url) as response:
+                if response.status != 200:
+                    raise aiohttp.ClientResponseError(response.request_info, response.history, status=response.status)
                 if url.endswith('.gz'):
                     compressed_data = await response.read()
                     return gzip.decompress(compressed_data).decode('utf-8', errors='ignore')
-                else:
-                    return await response.text(encoding='utf-8')
-    except Exception as e:
-        print(f"{url} 请求错误: {e}")
+                return await response.text(encoding='utf-8')
+        except Exception as e:
+            if attempt == 0:
+                await asyncio.sleep(1)
+                continue
+            print(f"{url} 请求错误: {e}")
     return None
 
 def process_display_name(display_name):
@@ -109,7 +113,8 @@ def parse_epg(epg_content):
             channel_display_names.append([channel_id, 'zh'])
         channels[channel_id] = channel_display_names
 
-    today = datetime.now(TZ_UTC_PLUS_8).date()
+    now = datetime.now(TZ_UTC_PLUS_8)
+    today = now.date()
     valid_channels = set()
 
     for programme in root.findall('programme'):
@@ -120,9 +125,9 @@ def parse_epg(epg_content):
         except Exception:
             continue
 
-        # 【优化 2】改善过滤机制：只要节目涵盖今天或未来，该频道即为有效
-        if channel_stop.date() >= today:
-            valid_channels.add(channel_id)
+        if channel_stop <= now:
+            continue
+        valid_channels.add(channel_id)
 
         # 【优化 1】修复对 root 节点的动态污染，改用纯净的独立 Element 创生
         channel_elem = ET.Element('programme', attrib={
@@ -156,30 +161,32 @@ def parse_epg(epg_content):
         
     channels = {k: v for k, v in channels.items() if k in valid_channels}
     programmes = {k: v for k, v in programmes.items() if k in valid_channels}
+    for cid, progs in programmes.items():
+        seen = set(); uniq = []
+        for prog in progs:
+            title = prog.findtext('title') or ''
+            key = (prog.get('start'), prog.get('stop'), title)
+            if key in seen: continue
+            seen.add(key); uniq.append(prog)
+        uniq.sort(key=lambda x: (x.get('start'), x.get('stop')))
+        programmes[cid] = uniq
 
     return channels, programmes
 
 def write_to_xml(all_channel_id, all_channel_names, programmes, filename):
-    if not os.path.exists('output'):
-        os.makedirs('output')
+    os.makedirs('output', exist_ok=True)
     current_time = datetime.now(TZ_UTC_PLUS_8).strftime("%Y%m%d%H%M%S %z")
     root = ET.Element('tv', attrib={'date': current_time})
-    
-    for channel_id in all_channel_id:
+    for channel_id in sorted(all_channel_id):
         channel_elem = ET.SubElement(root, 'channel', attrib={"id": channel_id})
-        for display_name_node in all_channel_names[channel_id]:
-            display_name = display_name_node[0]
-            langattr = display_name_node[1]
+        for display_name, langattr in all_channel_names[channel_id]:
             display_name_elem = ET.SubElement(channel_elem, 'display-name', attrib={"lang": langattr})
             display_name_elem.text = display_name
         for prog in programmes[channel_id]:
             prog.set('channel', channel_id)
             root.append(prog)
-
-    rough_string = ET.tostring(root, 'utf-8')
-    reparsed = minidom.parseString(rough_string)
-    with open(filename, 'w', encoding='utf-8') as f:
-        f.write(reparsed.toprettyxml(indent='\t', newl='\n'))
+    ET.indent(root, space='\t')
+    ET.ElementTree(root).write(filename, encoding='utf-8', xml_declaration=True)
 
 def compress_to_gz(input_filename, output_filename):
     with open(input_filename, 'rb') as f_in:
@@ -202,9 +209,13 @@ async def main():
     if not urls:
         print("No URLs found in config.txt.")
         return
-    tasks = [fetch_epg(url) for url in urls]
     print("Fetching EPG data...")
-    epg_contents = await tqdm_asyncio.gather(*tasks, desc="Fetching URLs")
+    connector = aiohttp.TCPConnector(limit=16, ssl=False)
+    timeout = aiohttp.ClientTimeout(total=60, connect=15, sock_read=30)
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/113.0.0.0 Safari/537.36"}
+    async with aiohttp.ClientSession(connector=connector, timeout=timeout, trust_env=True, headers=headers) as session:
+        tasks = [fetch_epg(session, url) for url in urls]
+        epg_contents = await tqdm_asyncio.gather(*tasks, desc="Fetching URLs")
     
     all_channels_map = {}
     all_channel_id = set()
